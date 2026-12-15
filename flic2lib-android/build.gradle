@@ -1,3 +1,5 @@
+import com.android.build.api.variant.BuildConfigField
+
 plugins {
     id "maven-publish"
     id "com.android.library"
@@ -11,20 +13,29 @@ group = 'io.flic'
 version = versionNumber
 
 android {
-    compileSdkVersion 36
+    compileSdk = 37
 
     defaultConfig {
-        minSdkVersion 19
-        targetSdkVersion 36
-        versionName versionNumber
-        buildConfigField("String", "VERSION_NAME", "\"${versionNumber}\"")
+        minSdk = 19
+        targetSdk = 37
+
+        // AGP 9 otherwise requires consumers to compile against at least our compileSdk.
+        // Keep the AGP 8 behaviour so apps with an older compileSdk can still use the library.
+        aarMetadata {
+            minCompileSdk = 1
+        }
 
         consumerProguardFiles 'consumer-rules.pro'
     }
 
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
+    }
+
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled = false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
@@ -39,21 +50,27 @@ android {
         }
     }
 
-    namespace "io.flic.flic2libandroid"
+    namespace = "io.flic.flic2libandroid"
 }
 
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.jar'])
 }
 
-tasks.register('androidJavadoc', Javadoc) {
-    source = android.sourceSets.main.java.srcDirs
-    classpath += project.files(android.getBootClasspath().join(File.pathSeparator))
-    android.libraryVariants.configureEach { variant ->
-        if (variant.name == 'release') {
-            classpath += variant.javaCompileProvider.get().classpath
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.buildConfigFields.put("VERSION_NAME", new BuildConfigField("String", "\"${versionNumber}\"", null))
+    }
+    onVariants(selector().withName('release')) { variant ->
+        tasks.named('androidJavadoc', Javadoc).configure {
+            classpath += variant.compileClasspath
         }
     }
+}
+
+tasks.register('androidJavadoc', Javadoc) {
+    source = file('src/main/java')
+    classpath += files(androidComponents.sdkComponents.bootClasspath)
 }
 
 tasks.register('androidJavadocJar', Jar) {
