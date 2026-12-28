@@ -46,6 +46,11 @@ public class Flic2ButtonListener {
     public static final int FAILURE_GENUINE_CHECK_FAILED_SUBCODE_INVALID_CALCULATED_SIGNATURE = 3;
 
     /**
+     * Subcode indicating that the X25519 public key the button sent in a quick verify didn't match the stored one.
+     */
+    public static final int FAILURE_GENUINE_CHECK_FAILED_SUBCODE_PUBLIC_KEY_MISMATCH = 4;
+
+    /**
      * Failure indicating that for an already paired button, verification of the button failed.
      */
     public static final int FAILURE_QUICK_VERIFY_SIGNATURE_MISMATCH = 13;
@@ -81,6 +86,35 @@ public class Flic2ButtonListener {
      * <p>The raw unknown result code is included as subcode.</p>
      */
     public static final int FAILURE_FULL_VERIFY_FAILED_WITH_UNKNOWN_RESULT_CODE = 18;
+
+    /**
+     * Failure indicating that the requested security features (application level AES-CTR or x25519 quick verify)
+     * were not applied although the button's last known firmware supports them, which indicates a downgrade attack.
+     *
+     * <p>This will include a subcode.</p>
+     */
+    public static final int FAILURE_SECURITY_NEGOTIATION_FAILED = 19;
+
+    /**
+     * Subcode indicating that the button didn't apply the requested AES-CTR encryption.
+     */
+    public static final int FAILURE_SECURITY_NEGOTIATION_FAILED_SUBCODE_AES_NOT_APPLIED = 0;
+
+    /**
+     * Subcode indicating that the button didn't apply the requested x25519 quick verify.
+     */
+    public static final int FAILURE_SECURITY_NEGOTIATION_FAILED_SUBCODE_X25519_NOT_APPLIED = 1;
+
+    /**
+     * Subcode indicating that the negotiated MTU is too small for an x25519 quick verify request although a large
+     * MTU was offered.
+     */
+    public static final int FAILURE_SECURITY_NEGOTIATION_FAILED_SUBCODE_MTU_TOO_SMALL = 2;
+
+    /**
+     * Subcode indicating that the button applied encryption that was not requested.
+     */
+    public static final int FAILURE_SECURITY_NEGOTIATION_FAILED_SUBCODE_UNEXPECTED_ENCRYPTION = 3;
 
     /**
      * Failure that can only happen during scan when the button is not in pairable mode.
@@ -358,5 +392,69 @@ public class Flic2ButtonListener {
      * @param event An event that indicates the progress of the collection of data from the fall event.
      */
     public void onFallDetectionUpdated(FallDetectionEvent event) {
+    }
+
+    /**
+     * Mic stream started.
+     *
+     * <p>Emitted when the button announces a stream. This happens when a stream starts, and also when the mic gets
+     * attached (see {@link Flic2Button#micConfigure}) and streams with undelivered data are replayed.</p>
+     *
+     * <p>All subsequent {@link #onMicStreamData} events, until {@link #onMicStreamEnded}, belong to this stream. If the
+     * connection is lost or the mic is detached before that, no {@link #onMicStreamEnded} is emitted for this object.
+     * Instead, when the mic is attached again, the stream is announced again with a new {@link MicStream} object. Use
+     * {@link MicStream#getDeviceDefinedId()} to match it with the previous one.</p>
+     *
+     * @param button The {@link Flic2Button} that fired the event.
+     * @param stream The stream.
+     */
+    public void onMicStreamStarted(Flic2Button button, MicStream stream) {
+    }
+
+    /**
+     * Mic stream data.
+     *
+     * <p>Contains one Opus packet (RFC 6716 section 3), possibly with multiple frames. Received audio is acknowledged
+     * automatically by the library.</p>
+     *
+     * <p>If {@code droppedAudio} is non-zero for the first packet received for this stream on this connection, the stream is
+     * resumed from a later position (e.g. after a reconnect). The decoder should then not perform packet loss concealment, but
+     * instead be fed with the actual packets and discard the first 80 ms of output (pre-roll). If the first packet starts at
+     * position 0, {@link MicStream#getPreSkip()} samples should be discarded instead. For later packets, non-zero
+     * {@code droppedAudio} indicates a gap that should be filled using packet loss concealment.</p>
+     *
+     * <p>Audio received before a disconnect may be received again when the stream is announced again after a reconnect.
+     * Discard such duplicate audio by position.</p>
+     *
+     * @param button The {@link Flic2Button} that fired the event.
+     * @param stream The stream the data belongs to.
+     * @param position Stream position (2.5 ms units) of the start of this Opus packet, i.e. after the dropped audio.
+     * @param droppedAudio Length of dropped audio (2.5 ms units) immediately preceding this Opus packet.
+     * @param opusPacket The Opus packet.
+     */
+    public void onMicStreamData(Flic2Button button, MicStream stream, long position, long droppedAudio, byte[] opusPacket) {
+    }
+
+    /**
+     * Mic stream ended.
+     *
+     * <p>The stream is complete. The end reason and total length are available in the {@link MicStream} object.</p>
+     *
+     * @param button The {@link Flic2Button} that fired the event.
+     * @param stream The stream.
+     */
+    public void onMicStreamEnded(Flic2Button button, MicStream stream) {
+    }
+
+    /**
+     * Mic detached.
+     *
+     * <p>Emitted when another logical connection (e.g. another app on this device) attached the mic. No more mic audio will
+     * be delivered to this app until it attaches again with {@link Flic2Button#micConfigure} or
+     * {@link Flic2Button#micStart}.</p>
+     *
+     * @param button The {@link Flic2Button} that fired the event.
+     */
+    public void onMicDetached(Flic2Button button) {
     }
 }

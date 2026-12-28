@@ -1223,6 +1223,75 @@ class Flic2Crypto {
         }
     }
 
+    /**
+     * Standard Chaskey-LTS MAC with a full 128-bit tag, for a message of any length.
+     *
+     * @param keys Subkeys from {@link #chaskeyGenerateSubkeys(byte[])}.
+     * @param data The message.
+     * @return 16-byte tag.
+     */
+    public static byte[] chaskeyLtsMac(int[] keys, byte[] data) {
+        int v0 = keys[0], v1 = keys[1], v2 = keys[2], v3 = keys[3];
+        int offset = 0;
+        int len = data.length;
+        for (;;) {
+            int keysOffset;
+            byte[] block;
+            int blockOffset;
+            if (len > 16) {
+                block = data;
+                blockOffset = offset;
+                offset += 16;
+                len -= 16;
+                keysOffset = 0;
+            } else if (len == 16) {
+                block = data;
+                blockOffset = offset;
+                keysOffset = 4;
+            } else {
+                block = new byte[16];
+                System.arraycopy(data, offset, block, 0, len);
+                block[len] = 0x01;
+                blockOffset = 0;
+                keysOffset = 8;
+            }
+            v0 ^= loadInt(block, blockOffset);
+            v1 ^= loadInt(block, blockOffset + 4);
+            v2 ^= loadInt(block, blockOffset + 8);
+            v3 ^= loadInt(block, blockOffset + 12);
+            if (keysOffset != 0) {
+                v0 ^= keys[keysOffset];
+                v1 ^= keys[keysOffset + 1];
+                v2 ^= keys[keysOffset + 2];
+                v3 ^= keys[keysOffset + 3];
+            }
+
+            v2 = (v2 >>> 16) | (v2 << 16);
+            for (int i = 0; i < 16; i++) {
+                v0 = v0 + v1;
+                v1 = v0 ^ ((v1 >>> 27) | (v1 << 5));
+                v2 = v3 + ((v2 >>> 16) | (v2 << 16));
+                v3 = v2 ^ ((v3 >>> 24) | (v3 << 8));
+                v2 = v2 + v1;
+                v0 = v3 + ((v0 >>> 16) | (v0 << 16));
+                v1 = v2 ^ ((v1 >>> 25) | (v1 << 7));
+                v3 = v0 ^ ((v3 >>> 19) | (v3 << 13));
+            }
+            v2 = (v2 >>> 16) | (v2 << 16);
+
+            if (keysOffset != 0) {
+                v0 ^= keys[keysOffset];
+                v1 ^= keys[keysOffset + 1];
+                v2 ^= keys[keysOffset + 2];
+                v3 ^= keys[keysOffset + 3];
+                byte[] res = new byte[16];
+                storeLong(res, 0, (v0 & 0xffffffffL) | ((long)v1 << 32));
+                storeLong(res, 8, (v2 & 0xffffffffL) | ((long)v3 << 32));
+                return res;
+            }
+        }
+    }
+
     public static byte[] chaskey16Bytes(int[] keys, byte[] data) {
         int v0, v1, v2, v3;
         v0 = keys[0] ^ keys[4] ^ loadInt(data, 0);

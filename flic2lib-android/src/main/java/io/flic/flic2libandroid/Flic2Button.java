@@ -73,6 +73,9 @@ public class Flic2Button {
     long nameTimestampUtcMs;
     short autoDisconnectTime = 511;
     PairingData pairingData;
+    byte[] buttonPublicKey; // The button's X25519 public key, null if not known
+    volatile Boolean hasMic; // As reported in the latest verification, persisted, null if not known
+    volatile boolean quickVerifyEcdhEnabled; // Request x25519 ECDH in the quick verify, persisted
     int firmwareVersion;
     long nextFirmwareCheckTimestamp;
     boolean unpaired;
@@ -240,6 +243,34 @@ public class Flic2Button {
         public void onFallDetectionUpdated(FallDetectionEvent event) {
             for (Flic2ButtonListener listener : listeners) {
                 listener.onFallDetectionUpdated(event);
+            }
+        }
+
+        @Override
+        public void onMicStreamStarted(Flic2Button button, MicStream stream) {
+            for (Flic2ButtonListener listener : listeners) {
+                listener.onMicStreamStarted(button, stream);
+            }
+        }
+
+        @Override
+        public void onMicStreamData(Flic2Button button, MicStream stream, long position, long droppedAudio, byte[] opusPacket) {
+            for (Flic2ButtonListener listener : listeners) {
+                listener.onMicStreamData(button, stream, position, droppedAudio, opusPacket);
+            }
+        }
+
+        @Override
+        public void onMicStreamEnded(Flic2Button button, MicStream stream) {
+            for (Flic2ButtonListener listener : listeners) {
+                listener.onMicStreamEnded(button, stream);
+            }
+        }
+
+        @Override
+        public void onMicDetached(Flic2Button button) {
+            for (Flic2ButtonListener listener : listeners) {
+                listener.onMicDetached(button);
             }
         }
     };
@@ -878,17 +909,286 @@ public class Flic2Button {
     }
 
     /**
+     * Whether the button has a mic, as reported by the button when the connection was last verified.
+     *
+     * <p>The value is persisted, so it is normally known also while the button is not connected. It is only unknown
+     * ({@code null}) for a button that was paired with a library version that didn't know about the mic, until the
+     * button has connected and been verified with this library version. It is always known once
+     * {@link Flic2ButtonListener#onReady(Flic2Button, long)} has been emitted.</p>
+     *
+     * <p>The mic methods ({@link #micConfigure}, {@link #micStart}, {@link #micStopByHostDefinedId},
+     * {@link #micStopByDeviceDefinedId}, {@link #micDiscard}, {@link #getMicOfflineConfig}) report {@code NOT_SUPPORTED}
+     * and send nothing to the button if this returns {@code false}.</p>
+     *
+     * @return {@code true} if the button has a mic, {@code false} if it doesn't, or {@code null} if not known yet.
+     */
+    public Boolean hasMic() {
+        return hasMic;
+    }
+
+    private void updateHasMic(boolean hasMic) {
+        if (!Boolean.valueOf(hasMic).equals(this.hasMic)) {
+            this.hasMic = hasMic;
+            manager.database.updateHasMic(this);
+        }
+    }
+
+    private Session getEstablishedSession() {
+        if (isConnected) {
+            Session s = currentGattCb.getSession();
+            if (s != null && s.isEstablished()) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    private boolean micNotSupported(Session s) {
+        // While not connected, use the persisted value
+        return s != null ? !s.hasMic : Boolean.FALSE.equals(hasMic);
+    }
+
+    /**
+     * Configures the mic rules and, if {@code acceptStreams}, attaches the mic to this app.
+     *
+     * <p>Attaching is done on this app's logical connection. At most one logical connection (e.g. app using the button over
+     * the BLE connection) has the mic attached at a time, and only that one receives audio. Attaching is per connection, so call
+     * this with {@code acceptStreams} at every {@link Flic2ButtonListener#onReady(Flic2Button, long)} to receive audio. When
+     * attached, streams with undelivered data are replayed through
+     * {@link Flic2ButtonListener#onMicStreamStarted(Flic2Button, MicStream)}. If another logical connection attaches the
+     * mic, {@link Flic2ButtonListener#onMicDetached(Flic2Button)} is emitted.</p>
+     *
+     * <p>The configuration consists of an offline rule map and an online rule map. Only the offline rules are persisted on the
+     * button. The online rules are only valid as long as this logical connection lasts and has the mic attached, so they need to
+     * be sent again after a reconnect or after the mic has been detached. The button is <em>online</em> while the logical
+     * connection that has the mic attached is connected, and <em>offline</em> otherwise (e.g. after a disconnect, or if no app
+     * has attached the mic since the button reconnected). The online rules are used for streams started while online, and the
+     * offline rules for streams started while offline, which are buffered on the button until delivered.</p>
+     *
+     * <p>The whole request must fit in a single packet of 128 bytes. Each rule takes 17 bytes and
+     * each distinct buzzer sound 1 + 2 * (number of notes) bytes, and their sum may be at most 120 bytes. In practice this means
+     * at most 7 rules in total (offline plus online), fewer if buzzer sounds are used. With {@code onlineSameAsOffline}, the rules
+     * are only sent (and counted) once, so this is the way to use the same up to 7 rules both offline and online.</p>
+     *
+     * <p>If the offline and online rules together don't fit, send two requests instead: one with only the offline rules
+     * ({@code onlineRules == null}) and one with only the online rules ({@code offlineRules == null}). A {@code null}
+     * rule list leaves the currently stored rules of that kind unchanged.</p>
+     *
+     * @param offlineRules Offline rules, or {@code null} to not change the offline rules. An empty list disables recording while offline.
+     * @param onlineRules Online rules, or {@code null} to not change the online rules (or if {@code onlineSameAsOffline}).
+     *                    If this attaches the mic and {@code onlineRules} is {@code null}, the online rules become empty.
+     * @param onlineSameAsOffline Use the offline rules in this request also as online rules. Requires {@code offlineRules != null} and {@code onlineRules == null}.
+     * @param acceptStreams Attach the mic and start accepting mic streams. Must be {@code true} if online rules are included.
+     *                      Use {@code false} to update the offline rules while keeping the mic detached.
+     * @param callback Called with the result. Might not be called if the link disconnects.
+     * @throws IllegalArgumentException If a rule is {@code null}, a parameter is out of range, a start trigger is used for the same button in more
+     *                                  than one rule of the same rule map, there are more than 15 distinct buzzer sounds,
+     *                                  or the request doesn't fit in a packet (see above).
+     */
+    public void micConfigure(List<MicRule> offlineRules, List<MicRule> onlineRules, boolean onlineSameAsOffline, boolean acceptStreams, MicConfigureCallback callback) {
+        final TxPacket.MicConfigureRequest request = new TxPacket.MicConfigureRequest(offlineRules, onlineRules, onlineSameAsOffline, acceptStreams);
+        final MicConfigureCallback cb = callback != null ? callback : new MicConfigureCallback() {
+            @Override
+            public void onResult(int result, boolean hasOngoingHostStream, long hostId, boolean hasBufferedData) {
+            }
+        };
+        manager.runOnHandlerThread(new Runnable() {
+            @Override
+            public void run() {
+                Session s = getEstablishedSession();
+                if (micNotSupported(s)) {
+                    cb.onResult(MicConfigureCallback.NOT_SUPPORTED, false, 0, false);
+                } else if (s != null) {
+                    s.micConfigure(request, cb);
+                } else {
+                    cb.onResult(MicConfigureCallback.NOT_READY, false, 0, false);
+                }
+            }
+        });
+    }
+
+    /**
+     * Starts a host-initiated mic stream.
+     *
+     * <p>Preempts an ongoing stream, unless the start fails (invalid parameters or buffer full), in which case the
+     * current stream continues. If this app has not attached the mic on this connection, it is implicitly attached.</p>
+     *
+     * <p>The whole request must fit in a single packet of 128 bytes. Each distinct buzzer sound in {@code params} takes
+     * 1 + 2 * (number of notes) bytes, and their sum may be at most 100 bytes. For example, a single sound of up to
+     * {@link MicBuzzerSound#MAX_NOTES} notes always fits, but four long sounds do not.</p>
+     *
+     * @param hostDefinedId An ID chosen by the app, which identifies the stream in {@link MicStream#getHostDefinedId()} and
+     *                      can be used to stop it with {@link #micStopByHostDefinedId}, also after a reconnect. Generate
+     *                      it randomly, to avoid collisions with streams that were already ongoing when the mic was attached.
+     * @param params The stream parameters. {@link MicStreamParams#failOfflineStart} and
+     *               {@link MicStreamParams#buzzOnOfflineStart} are unused, but still sent (and thus count towards the size
+     *               limit) so that they are reported back in {@link MicStream}.
+     * @param callback Called with the button's status (see {@link MicStartCallback}). Might not be called if the link disconnects.
+     * @throws IllegalArgumentException If {@code params} is {@code null}, a parameter is out of range, or the request
+     *                                  doesn't fit in a packet (see above).
+     */
+    public void micStart(long hostDefinedId, MicStreamParams params, MicStartCallback callback) {
+        final TxPacket.MicStartRequest request = new TxPacket.MicStartRequest(hostDefinedId, params);
+        final MicStartCallback cb = callback != null ? callback : new MicStartCallback() {
+            @Override
+            public void onResult(int result) {
+            }
+        };
+        manager.runOnHandlerThread(new Runnable() {
+            @Override
+            public void run() {
+                Session s = getEstablishedSession();
+                if (micNotSupported(s)) {
+                    cb.onResult(MicStartCallback.NOT_SUPPORTED);
+                } else if (s != null) {
+                    s.micStart(request, cb);
+                } else {
+                    cb.onResult(MicStartCallback.NOT_READY);
+                }
+            }
+        });
+    }
+
+    /**
+     * Stops a mic stream started by an app with {@link #micStart}, identified by the ID chosen by the app.
+     *
+     * @param hostDefinedId The ID given to {@link #micStart} (see {@link MicStream#getHostDefinedId()}).
+     * @param discard Also discard everything in the buffer belonging to the stream, including the end marker
+     *                (so no {@link Flic2ButtonListener#onMicStreamEnded} will be emitted).
+     * @param callback Called with the result. Might not be called if the link disconnects.
+     */
+    public void micStopByHostDefinedId(long hostDefinedId, boolean discard, MicStopCallback callback) {
+        micStop(hostDefinedId, false, discard, callback);
+    }
+
+    /**
+     * Stops a mic stream, identified by the ID chosen by the button.
+     *
+     * @param deviceDefinedId The ID chosen by the button (see {@link MicStream#getDeviceDefinedId()}).
+     * @param discard Also discard everything in the buffer belonging to the stream, including the end marker
+     *                (so no {@link Flic2ButtonListener#onMicStreamEnded} will be emitted).
+     * @param callback Called with the result. Might not be called if the link disconnects.
+     */
+    public void micStopByDeviceDefinedId(long deviceDefinedId, boolean discard, MicStopCallback callback) {
+        micStop(deviceDefinedId, true, discard, callback);
+    }
+
+    private void micStop(final long id, final boolean idIsDeviceDefined, final boolean discard, MicStopCallback callback) {
+        final MicStopCallback cb = callback != null ? callback : new MicStopCallback() {
+            @Override
+            public void onResult(int result) {
+            }
+        };
+        manager.runOnHandlerThread(new Runnable() {
+            @Override
+            public void run() {
+                Session s = getEstablishedSession();
+                if (micNotSupported(s)) {
+                    cb.onResult(MicStopCallback.NOT_SUPPORTED);
+                } else if (s != null) {
+                    s.micStop(new TxPacket.MicStopRequest(idIsDeviceDefined, discard, id), cb);
+                } else {
+                    cb.onResult(MicStopCallback.NOT_READY);
+                }
+            }
+        });
+    }
+
+    /**
+     * Discards everything in the mic buffer.
+     *
+     * @param keepOngoingRecording {@code true} to only drop fully finished recorded streams, {@code false} to also stop and discard an ongoing recording.
+     * @param clearConfigs Also clear all offline and online rules, so no rule starts a stream until the next {@link #micConfigure}.
+     * @param callback Called when done. Might not be called if the link disconnects. No
+     *                 {@link Flic2ButtonListener#onMicStreamEnded} is emitted for removed streams.
+     */
+    public void micDiscard(final boolean keepOngoingRecording, final boolean clearConfigs, MicDiscardCallback callback) {
+        final MicDiscardCallback cb = callback != null ? callback : new MicDiscardCallback() {
+            @Override
+            public void onResult(int result) {
+            }
+        };
+        manager.runOnHandlerThread(new Runnable() {
+            @Override
+            public void run() {
+                Session s = getEstablishedSession();
+                if (micNotSupported(s)) {
+                    cb.onResult(MicDiscardCallback.NOT_SUPPORTED);
+                } else if (s != null) {
+                    s.micDiscard(new TxPacket.MicDiscardRequest(keepOngoingRecording, clearConfigs), cb);
+                } else {
+                    cb.onResult(MicDiscardCallback.NOT_READY);
+                }
+            }
+        });
+    }
+
+    /**
+     * Reads the current offline mic config. Does not attach the mic.
+     *
+     * @param callback Called with the result. Might not be called if the link disconnects.
+     * @throws IllegalArgumentException If {@code callback} is {@code null}.
+     */
+    public void getMicOfflineConfig(final GetMicOfflineConfigCallback callback) {
+        if (callback == null) {
+            throw new IllegalArgumentException("callback is null");
+        }
+        manager.runOnHandlerThread(new Runnable() {
+            @Override
+            public void run() {
+                Session s = getEstablishedSession();
+                if (micNotSupported(s)) {
+                    callback.onResult(GetMicOfflineConfigCallback.NOT_SUPPORTED, null);
+                } else if (s != null) {
+                    s.getMicOfflineConfig(callback);
+                } else {
+                    callback.onResult(GetMicOfflineConfigCallback.NOT_READY, null);
+                }
+            }
+        });
+    }
+
+    /**
      * Exports the pairing key.
      *
      * <p>This is to be used in case a button pairing should be imported into Flic Hub SDK or Flic Device Manager.</p>
      *
-     * @return Pairing key
+     * @return Pairing key, or {@code null} if the button is not paired
      */
     public byte[] exportPairingKey() {
+        PairingData pairingData = this.pairingData;
         if (pairingData == null) {
             return null;
         }
+        // Once the pairing key is known elsewhere, use x25519 ECDH in the quick verify so that the session keys
+        // can't be derived from the pairing key alone
+        setQuickVerifyEcdhEnabled(true);
         return Utils.concatArrays(Utils.intToBytes(pairingData.identifier), pairingData.key);
+    }
+
+    /**
+     * Enables or disables x25519 ECDH in the quick verify (the verification of an already paired button) for this button.
+     *
+     * <p>Requires a large MTU (always the case over L2CAP and on Android 5.0+). If the last known firmware version of
+     * the button supports it but the button doesn't apply it, the connection fails with
+     * {@link Flic2ButtonListener#FAILURE_SECURITY_NEGOTIATION_FAILED}.</p>
+     *
+     * <p>The setting is persisted. Takes effect at the next connection attempt. Disabled by default, but enabled
+     * automatically by {@link #exportPairingKey()}.</p>
+     *
+     * @param enabled Whether to request ECDH quick verify.
+     */
+    void setQuickVerifyEcdhEnabled(final boolean enabled) {
+        if (quickVerifyEcdhEnabled == enabled) {
+            return;
+        }
+        quickVerifyEcdhEnabled = enabled;
+        manager.runOnHandlerThread(new Runnable() {
+            @Override
+            public void run() {
+                manager.database.updateQuickVerifyEcdhEnabled(Flic2Button.this);
+            }
+        });
     }
 
     /**
@@ -932,6 +1232,12 @@ public class Flic2Button {
 
         private static final int SIGNATURE_LENGTH = 5;
 
+        /** First firmware version supporting application level AES-CTR and x25519 quick verify. */
+        private static final int FIRMWARE_VERSION_SECURITY_EXTENSIONS = 26;
+
+        /** FullVerifyResponse2/FullVerifyFailResponse packets at least this long (incl. opcode and signature) are encrypted. */
+        private static final int MIN_ENCRYPTED_FULL_VERIFY_RESPONSE_2_LENGTH = 59 + SIGNATURE_LENGTH;
+
         private boolean onL2CAP;
         private SessionCallback sessionCallback;
         private int mtu;
@@ -954,7 +1260,22 @@ public class Flic2Button {
         private byte[] qvClientRandomBytes;
         private int[] chaskeyKeys;
 
+        // Security extensions (lib-global settings, set before start)
+        boolean aesEnabled;
+        boolean quickVerifyEcdhEnabled;
+        boolean largeMtuOffered;
+
+        private AesCtr aesTx;
+        private AesCtr aesRx;
+        private boolean fullVerifyUseAes;
+        private boolean fullVerifyRequestAes; // FullVerifyRequest2 encryption variant is 1
+        private byte[] fullVerifyButtonPublicKey;
+        private int qvBitfields;
+        private boolean qvRequestedAes;
+        private byte[] qvEcdhPrivateKey; // non-null if x25519 quick verify was requested
+
         private boolean isDuo;
+        private boolean hasMic;
         private boolean hasProcessedEndOfQueueMarker;
         private long lastTimestamp;
 
@@ -994,6 +1315,18 @@ public class Flic2Button {
         FallDetectionCollector fallDetectionCollector;
         byte fallDetectionScale;
 
+        private int micNextShortId;
+        private MicStream micCurrentStream;
+        private Runnable micAckRunnable;
+        private final Queue<MicConfigureCallback> micConfigureCallbacks = new LinkedList<>();
+        private final Queue<MicStartCallback> micStartCallbacks = new LinkedList<>();
+        private final Queue<TxPacket.MicStopRequest> micStopRequests = new LinkedList<>();
+        private final Queue<MicStopCallback> micStopCallbacks = new LinkedList<>();
+        private final Queue<TxPacket.MicDiscardRequest> micDiscardRequests = new LinkedList<>();
+        private final Queue<MicDiscardCallback> micDiscardCallbacks = new LinkedList<>();
+        private final Queue<GetMicOfflineConfigCallback> getMicOfflineConfigCallbacks = new LinkedList<>();
+        private boolean getMicOfflineConfigOutstanding; // At most one GetMicOfflineConfigRequest may be outstanding
+
         Session(boolean onL2CAP, SessionCallback sessionCallback) {
             this.onL2CAP = onL2CAP;
             this.sessionCallback = sessionCallback;
@@ -1008,6 +1341,10 @@ public class Flic2Button {
             if (batteryCheckTimerRunnable != null) {
                 manager.handler.removeCallbacks(batteryCheckTimerRunnable);
                 batteryCheckTimerRunnable = null;
+            }
+            if (micAckRunnable != null) {
+                manager.handler.removeCallbacks(micAckRunnable);
+                micAckRunnable = null;
             }
         }
 
@@ -1066,11 +1403,32 @@ public class Flic2Button {
 
         private void sendSignedPacket(TxPacket packet) {
             byte[] pkt = packet.getBytes();
+            if (aesTx != null) {
+                // Encrypt-then-MAC
+                pkt = aesTx.process(pkt);
+            }
             sendPacket(Utils.concatArrays(pkt, calcSignature(pkt, true)));
+        }
+
+        private void failSecurityNegotiation(int subCode) {
+            log("Security negotiation failed: " + subCode);
+            state = STATE_FAILED;
+            listener.onFailure(Flic2Button.this, Flic2ButtonListener.FAILURE_SECURITY_NEGOTIATION_FAILED, subCode);
+        }
+
+        private boolean lastKnownFirmwareSupportsSecurityExtensions() {
+            return Flic2Button.this.firmwareVersion >= FIRMWARE_VERSION_SECURITY_EXTENSIONS;
         }
 
         private void tryDequeueRequestQueue() {
             while (!requestQueue.isEmpty() && numRequestsPending < 2) {
+                if (requestQueue.peek() instanceof TxPacket.GetMicOfflineConfigRequest) {
+                    if (getMicOfflineConfigOutstanding) {
+                        // Wait for the response before sending the next one (and keep the request order)
+                        break;
+                    }
+                    getMicOfflineConfigOutstanding = true;
+                }
                 sendSignedPacket(requestQueue.remove());
                 ++numRequestsPending;
             }
@@ -1092,15 +1450,38 @@ public class Flic2Button {
         }
 
         private void sendQuickVerify() {
+            boolean useX25519 = false;
+            if (quickVerifyEcdhEnabled && largeMtuOffered) {
+                // The request with the public key needs a large MTU. Since we offered one, a smaller negotiated MTU
+                // indicates a MITM downgrade attack.
+                if (onL2CAP || mtu >= 3 + 1 + 1 + 16 + 32) {
+                    useX25519 = true;
+                } else if (lastKnownFirmwareSupportsSecurityExtensions()) {
+                    failSecurityNegotiation(Flic2ButtonListener.FAILURE_SECURITY_NEGOTIATION_FAILED_SUBCODE_MTU_TOO_SMALL);
+                    return;
+                } else {
+                    log("MTU " + mtu + " too small for x25519 quick verify");
+                }
+            }
+
             TxPacket.QuickVerifyRequest req = new TxPacket.QuickVerifyRequest();
             req.tmpId = tmpId;
             req.pairingId = Flic2Button.this.pairingData.identifier;
             req.random = new byte[7];
             Utils.secureRandom.nextBytes(req.random);
             qvClientRandomBytes = req.random;
-            req.encryptionVariant = 0;
+            qvRequestedAes = aesEnabled;
+            req.encryptionVariant = aesEnabled ? 1 : 0;
             req.signatureVariant = 0;
             req.supportsDuo = true;
+            if (useX25519) {
+                qvEcdhPrivateKey = new byte[32];
+                Utils.secureRandom.nextBytes(qvEcdhPrivateKey);
+                req.x25519PublicKey = Flic2Crypto.curve25519Base(qvEcdhPrivateKey);
+            } else {
+                qvEcdhPrivateKey = null;
+            }
+            qvBitfields = req.bitfields();
             sendUnsignedPacket(req);
             state = STATE_WAIT_QUICK_VERIFY;
         }
@@ -1452,6 +1833,67 @@ public class Flic2Button {
             }
         }
 
+        private void micConfigure(TxPacket.MicConfigureRequest request, MicConfigureCallback callback) {
+            sendSignedRequest(request);
+            micConfigureCallbacks.add(callback);
+        }
+
+        private void micStart(TxPacket.MicStartRequest request, MicStartCallback callback) {
+            sendSignedRequest(request);
+            micStartCallbacks.add(callback);
+        }
+
+        private void micStop(TxPacket.MicStopRequest request, MicStopCallback callback) {
+            sendSignedRequest(request);
+            micStopRequests.add(request);
+            micStopCallbacks.add(callback);
+        }
+
+        private void micDiscard(TxPacket.MicDiscardRequest request, MicDiscardCallback callback) {
+            sendSignedRequest(request);
+            micDiscardRequests.add(request);
+            micDiscardCallbacks.add(callback);
+        }
+
+        private void getMicOfflineConfig(GetMicOfflineConfigCallback callback) {
+            sendSignedRequest(new TxPacket.GetMicOfflineConfigRequest());
+            getMicOfflineConfigCallbacks.add(callback);
+        }
+
+        private void sendMicAck(MicStream stream, boolean seenEnd) {
+            long receivedSoFar = stream.receivedSoFar;
+            if (seenEnd && stream.totalLength > receivedSoFar) {
+                receivedSoFar = stream.totalLength;
+            }
+            sendSignedPacket(new TxPacket.MicAckInd(stream.shortId, receivedSoFar, seenEnd));
+            stream.ackDirty = false;
+        }
+
+        private void scheduleMicAck() {
+            if (micAckRunnable != null) {
+                return;
+            }
+            micAckRunnable = new Runnable() {
+                @Override
+                public void run() {
+                    micAckRunnable = null;
+                    MicStream s = micCurrentStream;
+                    if (state == STATE_SESSION_ESTABLISHED && s != null && s.ackDirty) {
+                        sendMicAck(s, false);
+                    }
+                }
+            };
+            manager.handler.postDelayed(micAckRunnable, 500);
+        }
+
+        private void dropMicCurrentStream() {
+            micCurrentStream = null;
+            if (micAckRunnable != null) {
+                manager.handler.removeCallbacks(micAckRunnable);
+                micAckRunnable = null;
+            }
+        }
+
         private void setAlwaysReconnect(boolean alwaysReconnect, SetAlwaysReconnectCallback callback) {
             if (!isDuo) {
                 callback.onResult(SetAlwaysReconnectCallback.NOT_SUPPORTED);
@@ -1517,6 +1959,7 @@ public class Flic2Button {
                     req.randomBytes = clientRandomBytes;
                     req.mustValidateAppToken = forceButtonValidationOfAppCredentials;
                     req.supportsDuo = true;
+                    req.encryptionVariant = fullVerifyRequestAes ? 1 : 0;
                     req.verifier = verifier;
                     sendUnsignedPacket(req);
                 } else {
@@ -1537,11 +1980,19 @@ public class Flic2Button {
                     req.encryptedAppToken = appToken;
                     req.mustValidateAppToken = forceButtonValidationOfAppCredentials;
                     req.supportsDuo = true;
+                    req.encryptionVariant = fullVerifyRequestAes ? 1 : 0;
                     req.verifier = verifier;
                     sendUnsignedPacket(req);
                 }
 
-                chaskeyKeys = Flic2Crypto.chaskeyGenerateSubkeys(Arrays.copyOf(Utils.createHmacSha256(fullVerifySharedSecret).doFinal(new byte[]{'S', 'K'}), 16));
+                byte[] sk = Utils.createHmacSha256(fullVerifySharedSecret).doFinal(new byte[]{'S', 'K'});
+                chaskeyKeys = Flic2Crypto.chaskeyGenerateSubkeys(Arrays.copyOf(sk, 16));
+                if (fullVerifyUseAes) {
+                    // The AES key is the 16 bytes after the Chaskey-LTS key
+                    byte[] aesKey = Arrays.copyOfRange(sk, 16, 32);
+                    aesTx = new AesCtr(aesKey, true);
+                    aesRx = new AesCtr(aesKey, false);
+                }
                 state = STATE_WAIT_FULL_VERIFY2;
             }
         }
@@ -1634,16 +2085,26 @@ public class Flic2Button {
                     byte[] sharedSecret = Flic2Crypto.curve25519(p.publicKey, fullVerifySecretKey);
                     clientRandomBytes = new byte[8];
                     Utils.secureRandom.nextBytes(clientRandomBytes);
+                    // The bitfields byte of FullVerifyRequest2 (TestIfReallyUnpairedRequest has none, so 0)
                     byte[] flags = new byte[1];
+                    fullVerifyUseAes = false;
+                    fullVerifyRequestAes = false;
                     if (state == STATE_WAIT_FULL_VERIFY1) {
                         flags[0] = (byte)(1 << 7); // supports duo
                         if (forceButtonValidationOfAppCredentials) {
                             flags[0] |= 1 << 6;
                         }
+                        if (aesEnabled) {
+                            // Set even if the button doesn't claim support, to avoid downgrade attacks
+                            flags[0] |= 1 << 3; // encryption variant 1 = AES-CTR
+                            fullVerifyRequestAes = true;
+                            fullVerifyUseAes = p.supportsAesCtr;
+                        }
                     }
+                    fullVerifyButtonPublicKey = p.publicKey;
                     MessageDigest md = Utils.createSha256();
                     md.update(sharedSecret);
-                    md.update((byte) i);
+                    md.update((byte) (i + (fullVerifyUseAes ? 4 : 0)));
                     md.update(p.random);
                     md.update(clientRandomBytes);
                     md.update(flags);
@@ -1682,7 +2143,8 @@ public class Flic2Button {
 
                 if (state == STATE_WAIT_QUICK_VERIFY) {
                     if (opcode == RxPacket.QUICK_VERIFY_RESPONSE && pkt.length >= 12 + SIGNATURE_LENGTH) {
-                        RxPacket.QuickVerifyResponse rsp = new RxPacket.QuickVerifyResponse(pkt);
+                        boolean x25519Used = qvEcdhPrivateKey != null && pkt.length >= RxPacket.QuickVerifyResponse.LENGTH_WITH_X25519 + SIGNATURE_LENGTH;
+                        RxPacket.QuickVerifyResponse rsp = new RxPacket.QuickVerifyResponse(pkt, x25519Used);
                         if (rsp.tmpId != tmpId) {
                             // To another app
                             return;
@@ -1690,12 +2152,54 @@ public class Flic2Button {
 
                         connId = packetConnId;
 
-                        byte[] data = new byte[16];
-                        System.arraycopy(qvClientRandomBytes, 0, data, 0, 7);
-                        data[7] = 0; // encryption and signature variant
-                        data[7] |= (byte)(1 << 6); // supports duo
-                        System.arraycopy(rsp.random, 0, data, 8, 8);
-                        chaskeyKeys = Flic2Crypto.chaskeyGenerateSubkeys(Flic2Crypto.chaskey16Bytes(Flic2Crypto.chaskeyGenerateSubkeys(Flic2Button.this.pairingData.key), data));
+                        byte[] sessionKey;
+                        byte[] aesKey = null;
+                        boolean storeButtonPublicKey = false;
+                        if (x25519Used) {
+                            if (!Utils.bdAddrBytesToString(rsp.bdAddr).equals(bdAddr) || (addressType != null && addressType != rsp.bdAddrType)) {
+                                state = STATE_FAILED;
+                                listener.onFailure(Flic2Button.this, Flic2ButtonListener.FAILURE_GENUINE_CHECK_FAILED, Flic2ButtonListener.FAILURE_GENUINE_CHECK_FAILED_SUBCODE_UNEXPECTED_BD_ADDR);
+                                return;
+                            }
+                            if (Flic2Button.this.buttonPublicKey != null) {
+                                if (!Arrays.equals(Flic2Button.this.buttonPublicKey, rsp.ecdhPublicKey)) {
+                                    state = STATE_FAILED;
+                                    listener.onFailure(Flic2Button.this, Flic2ButtonListener.FAILURE_GENUINE_CHECK_FAILED, Flic2ButtonListener.FAILURE_GENUINE_CHECK_FAILED_SUBCODE_PUBLIC_KEY_MISMATCH);
+                                    return;
+                                }
+                            } else {
+                                // Not stored (paired by an older lib version), validate it the same way as in a full verify
+                                byte[] msg = new byte[39];
+                                System.arraycopy(rsp.bdAddr, 0, msg, 0, 6);
+                                msg[6] = (byte) (rsp.bdAddrType ? 1 : 0);
+                                System.arraycopy(rsp.ecdhPublicKey, 0, msg, 7, 32);
+                                if (Flic2Crypto.ed25519Verify(rsp.signature, msg) < 0) {
+                                    state = STATE_FAILED;
+                                    listener.onFailure(Flic2Button.this, Flic2ButtonListener.FAILURE_GENUINE_CHECK_FAILED, Flic2ButtonListener.FAILURE_GENUINE_CHECK_FAILED_SUBCODE_INVALID_CERTIFICATE);
+                                    return;
+                                }
+                                storeButtonPublicKey = true;
+                            }
+                            byte[] sharedSecret = Flic2Crypto.curve25519(rsp.ecdhPublicKey, qvEcdhPrivateKey);
+                            MessageDigest md = Utils.createSha256();
+                            md.update(sharedSecret);
+                            md.update((byte) 0xff);
+                            md.update(rsp.random);
+                            md.update(qvClientRandomBytes);
+                            md.update((byte) qvBitfields);
+                            md.update(Utils.intToBytes(Flic2Button.this.pairingData.identifier));
+                            md.update(Flic2Button.this.pairingData.key);
+                            byte[] hash = md.digest();
+                            sessionKey = Arrays.copyOf(hash, 16);
+                            aesKey = Arrays.copyOfRange(hash, 16, 32);
+                        } else {
+                            byte[] data = new byte[16];
+                            System.arraycopy(qvClientRandomBytes, 0, data, 0, 7);
+                            data[7] = (byte) qvBitfields;
+                            System.arraycopy(rsp.random, 0, data, 8, 8);
+                            sessionKey = Flic2Crypto.chaskey16Bytes(Flic2Crypto.chaskeyGenerateSubkeys(Flic2Button.this.pairingData.key), data);
+                        }
+                        chaskeyKeys = Flic2Crypto.chaskeyGenerateSubkeys(sessionKey);
 
                         if (!Arrays.equals(calcSignature(Arrays.copyOf(pktWithOpcode, pktWithOpcode.length - SIGNATURE_LENGTH), false), Arrays.copyOfRange(pkt, pkt.length - SIGNATURE_LENGTH, pkt.length))) {
                             state = STATE_FAILED;
@@ -1703,7 +2207,37 @@ public class Flic2Button {
                             return;
                         }
 
+                        // The response is authenticated, now check that the requested features were applied
+                        if (qvEcdhPrivateKey != null && !x25519Used && lastKnownFirmwareSupportsSecurityExtensions()) {
+                            failSecurityNegotiation(Flic2ButtonListener.FAILURE_SECURITY_NEGOTIATION_FAILED_SUBCODE_X25519_NOT_APPLIED);
+                            return;
+                        }
+                        if (rsp.encryptionApplied && !qvRequestedAes) {
+                            failSecurityNegotiation(Flic2ButtonListener.FAILURE_SECURITY_NEGOTIATION_FAILED_SUBCODE_UNEXPECTED_ENCRYPTION);
+                            return;
+                        }
+                        if (qvRequestedAes && !rsp.encryptionApplied && lastKnownFirmwareSupportsSecurityExtensions()) {
+                            failSecurityNegotiation(Flic2ButtonListener.FAILURE_SECURITY_NEGOTIATION_FAILED_SUBCODE_AES_NOT_APPLIED);
+                            return;
+                        }
+                        if (rsp.encryptionApplied) {
+                            if (aesKey == null) {
+                                aesKey = Flic2Crypto.chaskeyLtsMac(chaskeyKeys, new byte[]{'A', 'E', 'S'});
+                            }
+                            // The response itself is unencrypted, all subsequent packets are encrypted
+                            aesTx = new AesCtr(aesKey, true);
+                            aesRx = new AesCtr(aesKey, false);
+                        }
+                        log("Quick verify: x25519 " + x25519Used + ", AES " + rsp.encryptionApplied + (x25519Used ? ", firmware " + rsp.firmwareVersion : ""));
+
+                        if (storeButtonPublicKey) {
+                            Flic2Button.this.buttonPublicKey = rsp.ecdhPublicKey;
+                            manager.database.updateButtonPublicKey(Flic2Button.this);
+                        }
+
                         isDuo = rsp.isDuo;
+                        hasMic = rsp.hasMic;
+                        updateHasMic(rsp.hasMic);
 
                         state = STATE_SESSION_ESTABLISHED;
                         sendInit();
@@ -1727,13 +2261,25 @@ public class Flic2Button {
                     return;
                 }
 
-                if (opcode == RxPacket.FULL_VERIFY_RESPONSE_2 && state == STATE_WAIT_FULL_VERIFY2 && pkt.length >= 17 + SIGNATURE_LENGTH) {
-                    if (!Arrays.equals(calcSignature(Arrays.copyOf(pktWithOpcode, pktWithOpcode.length - SIGNATURE_LENGTH), false), Arrays.copyOfRange(pkt, pkt.length - SIGNATURE_LENGTH, pkt.length))) {
+                // When encrypted, FullVerifyResponse2 is recognized by its length, since the opcode is encrypted
+                if (state == STATE_WAIT_FULL_VERIFY2 && (fullVerifyUseAes ? pktWithOpcode.length >= MIN_ENCRYPTED_FULL_VERIFY_RESPONSE_2_LENGTH : opcode == RxPacket.FULL_VERIFY_RESPONSE_2 && pkt.length >= 17 + SIGNATURE_LENGTH)) {
+                    byte[] body = Arrays.copyOf(pktWithOpcode, pktWithOpcode.length - SIGNATURE_LENGTH);
+                    if (!Arrays.equals(calcSignature(body, false), Arrays.copyOfRange(pkt, pkt.length - SIGNATURE_LENGTH, pkt.length))) {
                         state = STATE_FAILED;
                         listener.onFailure(Flic2Button.this, Flic2ButtonListener.FAILURE_GENUINE_CHECK_FAILED, Flic2ButtonListener.FAILURE_GENUINE_CHECK_FAILED_SUBCODE_INVALID_CALCULATED_SIGNATURE);
                         return;
                     }
-                    RxPacket.FullVerifyResponse2 rsp = new RxPacket.FullVerifyResponse2(pkt);
+                    if (fullVerifyUseAes) {
+                        body = aesRx.process(body);
+                        if ((body[0] & 0xff) != RxPacket.FULL_VERIFY_RESPONSE_2) {
+                            log("Unexpected opcode in encrypted full verify response: " + (body[0] & 0xff));
+                            state = STATE_FAILED;
+                            listener.onFailure(Flic2Button.this, Flic2ButtonListener.FAILURE_GENUINE_CHECK_FAILED, Flic2ButtonListener.FAILURE_GENUINE_CHECK_FAILED_SUBCODE_INVALID_CALCULATED_SIGNATURE);
+                            return;
+                        }
+                    }
+                    RxPacket.FullVerifyResponse2 rsp = new RxPacket.FullVerifyResponse2(Arrays.copyOfRange(body, 1, body.length));
+                    log("Full verify: AES " + fullVerifyUseAes + " (requested " + fullVerifyRequestAes + ")");
                     if (!rsp.appCredentialsMatch) {
                         if (forceButtonValidationOfAppCredentials) {
                             state = STATE_FAILED;
@@ -1757,12 +2303,15 @@ public class Flic2Button {
                     Flic2Button.this.firmwareVersion = rsp.firmwareVersion;
                     Flic2Button.this.name = rsp.name;
                     Flic2Button.this.pairingData = new PairingData(pairingIdentifier, pairingKey);
+                    Flic2Button.this.buttonPublicKey = fullVerifyButtonPublicKey;
                     Flic2Button.this.addressType = tmpBdAddressType;
                     Flic2Button.this.lastKnownBatteryVoltage = rsp.batteryLevel * 3.6f / 1024.0f;
                     Flic2Button.this.lastKnownBatteryTimestampUtcMs = System.currentTimeMillis();
+                    Flic2Button.this.hasMic = rsp.hasMic;
                     manager.database.addButton(Flic2Button.this);
 
                     isDuo = rsp.isDuo;
+                    hasMic = rsp.hasMic;
 
                     state = STATE_SESSION_ESTABLISHED;
                     sendInit();
@@ -1841,7 +2390,14 @@ public class Flic2Button {
                     sessionCallback.restart(5000);
                     return;
                 }
-                pkt = Arrays.copyOf(pkt, pkt.length - SIGNATURE_LENGTH);
+                if (aesRx != null) {
+                    pktWithOpcode = aesRx.process(Arrays.copyOf(pktWithOpcode, pktWithOpcode.length - SIGNATURE_LENGTH));
+                    opcode = pktWithOpcode[0] & 0xff;
+                    pkt = Arrays.copyOfRange(pktWithOpcode, 1, pktWithOpcode.length);
+                    log("Decrypted opcode " + opcode);
+                } else {
+                    pkt = Arrays.copyOf(pkt, pkt.length - SIGNATURE_LENGTH);
+                }
 
                 if (opcode == RxPacket.INIT_BUTTON_EVENTS_RESPONSE_WITH_BOOT_ID || opcode == RxPacket.INIT_BUTTON_EVENTS_RESPONSE_WITHOUT_BOOT_ID || opcode == RxPacket.INIT_BUTTON_EVENTS_DUO_RESPONSE_WITH_BOOT_ID || opcode == RxPacket.INIT_BUTTON_EVENTS_DUO_RESPONSE_WITHOUT_BOOT_ID) {
                     responseReceived();
@@ -2372,6 +2928,140 @@ public class Flic2Button {
                 if (opcode == RxPacket.CANCEL_FALL_DETECTION_RESPONSE) {
                     --fallDetectionNumPendingRequests;
                     responseReceived();
+                    return;
+                }
+
+                if (opcode == RxPacket.MIC_CONFIGURE_RESPONSE) {
+                    responseReceived();
+                    MicConfigureCallback cb = micConfigureCallbacks.poll();
+                    RxPacket.MicConfigureResponse rsp = new RxPacket.MicConfigureResponse(pkt);
+                    log("Mic configure response: status " + rsp.status + ", ongoing host stream " + rsp.hasOngoingHostStream + ", buffered data " + rsp.hasBufferedData);
+                    if (cb != null) {
+                        cb.onResult(rsp.status, rsp.hasOngoingHostStream, rsp.hasOngoingHostStream ? rsp.hostId : 0, rsp.hasBufferedData);
+                    }
+                    return;
+                }
+
+                if (opcode == RxPacket.MIC_START_RESPONSE) {
+                    responseReceived();
+                    MicStartCallback cb = micStartCallbacks.poll();
+                    RxPacket.MicStartResponse rsp = new RxPacket.MicStartResponse(pkt);
+                    if (rsp.status != MicStartCallback.SUCCESS) {
+                        log("Mic start failed: status " + rsp.status);
+                    }
+                    if (cb != null) {
+                        cb.onResult(rsp.status);
+                    }
+                    return;
+                }
+
+                if (opcode == RxPacket.MIC_STOP_RESPONSE) {
+                    responseReceived();
+                    TxPacket.MicStopRequest request = micStopRequests.poll();
+                    MicStopCallback cb = micStopCallbacks.poll();
+                    RxPacket.MicStopResponse rsp = new RxPacket.MicStopResponse(pkt);
+                    MicStream s = micCurrentStream;
+                    if (rsp.status == MicStopCallback.SUCCESS && request != null && request.discard && s != null) {
+                        boolean matches = request.idIsDeviceDefined ? s.deviceId == request.id : (s.originHost && s.hostId == request.id);
+                        if (matches) {
+                            // The stream's remaining data and end marker are discarded, so nothing more will arrive for it
+                            dropMicCurrentStream();
+                        }
+                    }
+                    if (cb != null) {
+                        cb.onResult(rsp.status);
+                    }
+                    return;
+                }
+
+                if (opcode == RxPacket.MIC_DISCARD_RESPONSE) {
+                    responseReceived();
+                    TxPacket.MicDiscardRequest request = micDiscardRequests.poll();
+                    MicDiscardCallback cb = micDiscardCallbacks.poll();
+                    MicStream s = micCurrentStream;
+                    if (s != null && request != null && (!request.keepOngoingRecording || s.recordingCompleted)) {
+                        // All future mic packets belong to new streams
+                        dropMicCurrentStream();
+                    }
+                    if (cb != null) {
+                        cb.onResult(MicDiscardCallback.SUCCESS);
+                    }
+                    return;
+                }
+
+                if (opcode == RxPacket.GET_MIC_OFFLINE_CONFIG_RESPONSE) {
+                    getMicOfflineConfigOutstanding = false;
+                    responseReceived();
+                    GetMicOfflineConfigCallback cb = getMicOfflineConfigCallbacks.poll();
+                    RxPacket.GetMicOfflineConfigResponse rsp = new RxPacket.GetMicOfflineConfigResponse(pkt);
+                    if (cb != null) {
+                        cb.onResult(GetMicOfflineConfigCallback.SUCCESS, rsp.rules);
+                    }
+                    return;
+                }
+
+                if (opcode == RxPacket.MIC_STREAM_STARTED_NOTIFICATION) {
+                    RxPacket.MicStreamStartedNotification notification = new RxPacket.MicStreamStartedNotification(pkt);
+                    MicStream stream = notification.stream;
+                    stream.shortId = micNextShortId;
+                    micNextShortId = (micNextShortId + 1) & 0x1fff;
+                    if (micCurrentStream != null) {
+                        log("Mic stream started while previous stream " + micCurrentStream.shortId + " has not ended");
+                    }
+                    dropMicCurrentStream();
+                    micCurrentStream = stream;
+                    log("Mic stream started: " + stream);
+                    listener.onMicStreamStarted(Flic2Button.this, stream);
+                    return;
+                }
+
+                if (opcode == RxPacket.MIC_STREAM_ENDED_NOTIFICATION) {
+                    RxPacket.MicStreamEndedNotification notification = new RxPacket.MicStreamEndedNotification(pkt);
+                    MicStream stream = micCurrentStream;
+                    if (stream == null) {
+                        log("Mic stream ended without a current stream");
+                        return;
+                    }
+                    dropMicCurrentStream();
+                    stream.ended = true;
+                    stream.stopTimestamp = notification.stopTimestamp;
+                    stream.totalLength = notification.totalLength;
+                    stream.endReason = notification.reason;
+                    stream.stopTriggerId = notification.stopTriggerId;
+                    stream.stopButton = notification.stopButton;
+                    sendMicAck(stream, true);
+                    log("Mic stream ended: " + stream);
+                    listener.onMicStreamEnded(Flic2Button.this, stream);
+                    return;
+                }
+
+                if (opcode == RxPacket.MIC_DATA_NOTIFICATION || opcode == RxPacket.MIC_DATA_NO_DROP_NOTIFICATION) {
+                    RxPacket.MicDataNotification notification = new RxPacket.MicDataNotification(pkt, opcode == RxPacket.MIC_DATA_NOTIFICATION);
+                    MicStream stream = micCurrentStream;
+                    if (stream == null) {
+                        log("Mic data without a current stream");
+                        return;
+                    }
+                    int duration = MicStream.opusPacketDuration(notification.opusPacket);
+                    if (duration < 0) {
+                        log("Malformed Opus packet");
+                        duration = 0;
+                    }
+                    stream.receivedSoFar += notification.droppedAudio;
+                    long position = stream.receivedSoFar;
+                    stream.receivedSoFar += duration;
+                    stream.ackDirty = true;
+                    scheduleMicAck();
+                    listener.onMicStreamData(Flic2Button.this, stream, position, notification.droppedAudio, notification.opusPacket);
+                    return;
+                }
+
+                if (opcode == RxPacket.MIC_DETACHED_NOTIFICATION) {
+                    log("Mic detached");
+                    dropMicCurrentStream();
+                    // If this logical connection attaches again, the button restarts short IDs from 0
+                    micNextShortId = 0;
+                    listener.onMicDetached(Flic2Button.this);
                     return;
                 }
             } catch (RxPacket.UnexpectedEndOfPacketException ex) {

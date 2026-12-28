@@ -89,6 +89,8 @@ public class Flic2Manager {
     boolean forceButtonValidationOfAppCredentials;
     byte[] appCredential;
 
+    boolean applicationLevelEncryptionEnabled = true;
+
     private final LinkedList<Flic2Button> allButtons = new LinkedList<>();
 
     private Flic2Manager() {
@@ -194,6 +196,26 @@ public class Flic2Manager {
      */
     public void setLogger(LoggerInterface logger) {
         this.logger = logger;
+    }
+
+    /**
+     * Enables or disables application level AES128-CTR encryption of the packets exchanged with the buttons.
+     *
+     * <p>Encryption is only used if the button's firmware supports it. If the last known firmware version of a paired
+     * button supports it but the button doesn't apply it, the connection fails with
+     * {@link Flic2ButtonListener#FAILURE_SECURITY_NEGOTIATION_FAILED}.</p>
+     *
+     * <p>Takes effect at the next connection or pairing attempt. Enabled by default.</p>
+     *
+     * @param enabled Whether to request AES-CTR encryption.
+     */
+    void setApplicationLevelEncryptionEnabled(final boolean enabled) {
+        runOnHandlerThread(new Runnable() {
+            @Override
+            public void run() {
+                applicationLevelEncryptionEnabled = enabled;
+            }
+        });
     }
 
     void log(String action) {
@@ -1001,6 +1023,9 @@ public class Flic2Manager {
             });
             session.appCredential = appCredential;
             session.forceButtonValidationOfAppCredentials = forceButtonValidationOfAppCredentials;
+            session.aesEnabled = applicationLevelEncryptionEnabled;
+            session.quickVerifyEcdhEnabled = button.quickVerifyEcdhEnabled;
+            session.largeMtuOffered = onL2CAP || Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP;
             session.start(mtu);
         }
 

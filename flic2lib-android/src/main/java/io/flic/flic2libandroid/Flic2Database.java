@@ -12,7 +12,7 @@ import java.util.Arrays;
 import java.util.List;
 
 class Flic2Database extends SQLiteOpenHelper {
-    private static final int DB_VERSION = 2;
+    private static final int DB_VERSION = 3;
     private static final String DB_NAME = "flic2_database";
 
     public Flic2Database(Context context) {
@@ -51,6 +51,11 @@ class Flic2Database extends SQLiteOpenHelper {
             db.execSQL("ALTER TABLE buttons ADD COLUMN last_known_battery_voltage REAL");
             db.execSQL("ALTER TABLE buttons ADD COLUMN last_known_battery_timestamp_utc_ms INTEGER");
         }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE buttons ADD COLUMN button_public_key BLOB");
+            db.execSQL("ALTER TABLE buttons ADD COLUMN quick_verify_ecdh_enabled INTEGER NOT NULL DEFAULT 0");
+            db.execSQL("ALTER TABLE buttons ADD COLUMN has_mic INTEGER"); // NULL = not known
+        }
     }
 
     public void addButton(Flic2Button button) {
@@ -65,6 +70,9 @@ class Flic2Database extends SQLiteOpenHelper {
         values.put("firmware_version", button.firmwareVersion);
         values.put("next_firmware_check_timestamp", button.nextFirmwareCheckTimestamp);
         values.put("pairing_data", Utils.concatArrays(Utils.intToBytes(button.pairingData.identifier), button.pairingData.key));
+        values.put("button_public_key", button.buttonPublicKey);
+        values.put("quick_verify_ecdh_enabled", button.quickVerifyEcdhEnabled ? 1 : 0);
+        values.put("has_mic", button.hasMic ? 1 : 0); // Always known after pairing
         if (button.eventCount[0] != 0 || button.eventCount[1] != 0) {
             values.put("boot_id", button.bootId);
             values.put("event_counter", (button.eventCount[0] & 0xffffffffL) | ((long)button.eventCount[1] << 32));
@@ -137,6 +145,27 @@ class Flic2Database extends SQLiteOpenHelper {
         update(button, values);
     }
 
+    public void updateHasMic(Flic2Button button) {
+        ContentValues values = new ContentValues();
+        values.put("has_mic", button.hasMic ? 1 : 0); // Only called after it has become known
+
+        update(button, values);
+    }
+
+    public void updateQuickVerifyEcdhEnabled(Flic2Button button) {
+        ContentValues values = new ContentValues();
+        values.put("quick_verify_ecdh_enabled", button.quickVerifyEcdhEnabled ? 1 : 0);
+
+        update(button, values);
+    }
+
+    public void updateButtonPublicKey(Flic2Button button) {
+        ContentValues values = new ContentValues();
+        values.put("button_public_key", button.buttonPublicKey);
+
+        update(button, values);
+    }
+
     @SuppressLint("Range")
     public List<Flic2Button> getButtons(Flic2Manager manager) {
         SQLiteDatabase db = getWritableDatabase();
@@ -162,6 +191,10 @@ class Flic2Database extends SQLiteOpenHelper {
                 button.advSettingsConfigured = query.getInt(query.getColumnIndex("adv_settings_configured"));
                 button.lastKnownBatteryVoltage = query.isNull(query.getColumnIndex("last_known_battery_voltage")) ? null : query.getFloat(query.getColumnIndex("last_known_battery_voltage"));
                 button.lastKnownBatteryTimestampUtcMs = query.isNull(query.getColumnIndex("last_known_battery_timestamp_utc_ms")) ? null : query.getLong(query.getColumnIndex("last_known_battery_timestamp_utc_ms"));
+                byte[] buttonPublicKey = query.getBlob(query.getColumnIndex("button_public_key"));
+                button.buttonPublicKey = buttonPublicKey != null && buttonPublicKey.length == 32 ? buttonPublicKey : null;
+                button.quickVerifyEcdhEnabled = query.getInt(query.getColumnIndex("quick_verify_ecdh_enabled")) != 0;
+                button.hasMic = query.isNull(query.getColumnIndex("has_mic")) ? null : query.getInt(query.getColumnIndex("has_mic")) != 0;
                 buttons.add(button);
             } while (query.moveToNext());
         }

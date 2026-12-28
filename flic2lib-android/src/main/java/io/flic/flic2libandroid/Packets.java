@@ -1,9 +1,16 @@
 package io.flic.flic2libandroid;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 abstract class TxPacket {
+    /** Max length of a packet the button accepts, including opcode and signature. */
+    static final int MAX_PACKET_LENGTH = 128;
+    /** Length of the Chaskey signature appended to signed packets. */
+    static final int SIGNATURE_LENGTH = 5;
+
     public static final int FULL_VERIFY_REQUEST_1 = 0;
     public static final int FULL_VERIFY_REQUEST_2_WITH_APP_TOKEN = 1;
     public static final int FULL_VERIFY_REQUEST_2_WITHOUT_APP_TOKEN = 2;
@@ -47,6 +54,12 @@ abstract class TxPacket {
     public static final int PLAY_BUZZER_SOUND_REQUEST = 43;
     public static final int CONFIGURE_FALL_DETECTION_REQUEST = 44;
     public static final int CANCEL_FALL_DETECTION_REQUEST = 45;
+    public static final int MIC_CONFIGURE_REQUEST = 46;
+    public static final int MIC_START_REQUEST = 47;
+    public static final int MIC_STOP_REQUEST = 48;
+    public static final int MIC_ACK_IND = 49;
+    public static final int MIC_DISCARD_REQUEST = 50;
+    public static final int GET_MIC_OFFLINE_CONFIG_REQUEST = 51;
 
 
     protected abstract void write(Writer w);
@@ -127,6 +140,28 @@ abstract class TxPacket {
         }
     }
 
+    static int encodedLength(List<MicBuzzerSound> sounds) {
+        int length = 0;
+        for (MicBuzzerSound sound : sounds) {
+            length += sound.encodedLength();
+        }
+        return length;
+    }
+
+    /**
+     * Checks that a signed packet with the given length (excluding signature) fits in a packet.
+     *
+     * @param length Length including opcode, excluding signature.
+     * @param fixedLength Length of the fixed part (including opcode), for the error message.
+     * @param contents Description of the variable part, for the error message.
+     */
+    static void checkSignedPacketLength(int length, int fixedLength, String contents) {
+        if (length + SIGNATURE_LENGTH > MAX_PACKET_LENGTH) {
+            throw new IllegalArgumentException("Request too large (" + (length + SIGNATURE_LENGTH) + " bytes, max: " + MAX_PACKET_LENGTH +
+                    "). " + contents + " may take at most " + (MAX_PACKET_LENGTH - SIGNATURE_LENGTH - fixedLength) + " bytes in total.");
+        }
+    }
+
     public byte[] getBytes() {
         Writer w = new Writer();
         write(w);
@@ -195,17 +230,23 @@ abstract class TxPacket {
         boolean supportsDuo;
         int tmpId;
         int pairingId;
+        byte[] x25519PublicKey; // null = don't request x25519 session key derivation
+
+        /** The bitfields byte following the random bytes, as included in the session key derivation. */
+        int bitfields() {
+            return (signatureVariant & 7) | ((encryptionVariant & 7) << 3) | (supportsDuo ? 1 << 6 : 0) | (x25519PublicKey != null ? 1 << 7 : 0);
+        }
 
         @Override
         protected void write(Writer w) {
             w.opcode(QUICK_VERIFY_REQUEST);
             w.ba(random);
-            w.bits(signatureVariant, 3);
-            w.bits(encryptionVariant, 3);
-            w.bitBool(supportsDuo);
-            w.bitsPadding(1);
+            w.b(bitfields());
             w.i(tmpId);
             w.i(pairingId);
+            if (x25519PublicKey != null) {
+                w.ba(x25519PublicKey);
+            }
         }
     }
 
@@ -663,6 +704,180 @@ abstract class TxPacket {
             w.opcode(CANCEL_FALL_DETECTION_REQUEST);
         }
     }
+
+    static class MicConfigureRequest extends TxPacket {
+        static final int DONT_CHANGE = 15;
+        static final int ONLINE_SAME_AS_OFFLINE = 14;
+        static final int FIXED_LENGTH = 3; // Opcode and header
+        static final int RULE_LENGTH = 17;
+
+        final List<MicRule> offlineRules; // null = don't change
+        final List<MicRule> onlineRules; // null = don't change or same as offline
+        final boolean onlineSameAsOffline;
+        final boolean acceptStreams;
+        final List<MicBuzzerSound> sounds = new ArrayList<>();
+
+        MicConfigureRequest(List<MicRule> offlineRules, List<MicRule> onlineRules, boolean onlineSameAsOffline, boolean acceptStreams) {
+            if (onlineSameAsOffline && (offlineRules == null || onlineRules != null)) {
+                throw new IllegalArgumentException("onlineSameAsOffline requires offline rules and no online rules");
+            }
+            if (offlineRules != null && offlineRules.size() > 14) {
+                throw new IllegalArgumentException("Too many offline rules (" + offlineRules.size() + "), max: 14");
+            }
+            if (onlineRules != null && onlineRules.size() > 13) {
+                throw new IllegalArgumentException("Too many online rules (" + onlineRules.size() + "), max: 13");
+            }
+            if ((onlineRules != null || onlineSameAsOffline) && !acceptStreams) {
+                throw new IllegalArgumentException("acceptStreams must be true if online rules are included");
+            }
+            this.offlineRules = offlineRules;
+            this.onlineRules = onlineRules;
+            this.onlineSameAsOffline = onlineSameAsOffline;
+            this.acceptStreams = acceptStreams;
+            for (List<MicRule> rules : Arrays.asList(offlineRules, onlineRules)) {
+                if (rules != null) {
+                    String mapName = rules == offlineRules ? "offline" : "online";
+                    int usedBig = 0;
+                    int usedSmall = 0;
+                    for (MicRule rule : rules) {
+                        if (rule == null) {
+                            throw new IllegalArgumentException("An " + mapName + " rule is null");
+                        }
+                        rule.validate();
+                        if ((rule.bigButtonStartTriggers & usedBig) != 0 || (rule.smallButtonStartTriggers & usedSmall) != 0) {
+                            throw new IllegalArgumentException("A start trigger is used in more than one " + mapName + " rule for the same button");
+                        }
+                        usedBig |= rule.bigButtonStartTriggers;
+                        usedSmall |= rule.smallButtonStartTriggers;
+                        rule.collectSounds(sounds);
+                    }
+                }
+            }
+            if (sounds.size() > 15) {
+                throw new IllegalArgumentException("Too many distinct buzzer sounds (" + sounds.size() + "), max: 15");
+            }
+            int numRules = (offlineRules != null ? offlineRules.size() : 0) + (onlineRules != null ? onlineRules.size() : 0);
+            checkSignedPacketLength(FIXED_LENGTH + numRules * RULE_LENGTH + encodedLength(sounds), FIXED_LENGTH,
+                    "Rules (17 bytes each) and distinct buzzer sounds (1 + 2 * notes bytes each)");
+        }
+
+        @Override
+        protected void write(Writer w) {
+            w.opcode(MIC_CONFIGURE_REQUEST);
+            w.bits(offlineRules == null ? DONT_CHANGE : offlineRules.size(), 4);
+            w.bits(onlineSameAsOffline ? ONLINE_SAME_AS_OFFLINE : onlineRules == null ? DONT_CHANGE : onlineRules.size(), 4);
+            w.bits(sounds.size(), 4);
+            w.bitBool(acceptStreams);
+            w.bitsPadding(3);
+            for (List<MicRule> rules : Arrays.asList(offlineRules, onlineRules)) {
+                if (rules != null) {
+                    for (MicRule rule : rules) {
+                        rule.write(w, sounds);
+                    }
+                }
+            }
+            for (MicBuzzerSound sound : sounds) {
+                sound.write(w);
+            }
+        }
+    }
+
+    static class MicStartRequest extends TxPacket {
+        final long hostId;
+        final MicStreamParams params;
+        final List<MicBuzzerSound> sounds = new ArrayList<>();
+
+        static final int FIXED_LENGTH = 1 + 8 + 13 + 1; // Opcode, host id, params and number of sounds
+
+        MicStartRequest(long hostId, MicStreamParams params) {
+            if (params == null) {
+                throw new IllegalArgumentException("params is null");
+            }
+            params.validate();
+            params.collectSounds(sounds);
+            checkSignedPacketLength(FIXED_LENGTH + encodedLength(sounds), FIXED_LENGTH,
+                    "Distinct buzzer sounds (1 + 2 * notes bytes each)");
+            this.hostId = hostId;
+            this.params = params;
+        }
+
+        @Override
+        protected void write(Writer w) {
+            w.opcode(MIC_START_REQUEST);
+            w.l(hostId);
+            params.write(w, sounds);
+            w.b(sounds.size());
+            for (MicBuzzerSound sound : sounds) {
+                sound.write(w);
+            }
+        }
+    }
+
+    static class MicStopRequest extends TxPacket {
+        final boolean idIsDeviceDefined;
+        final boolean discard;
+        final long id;
+
+        MicStopRequest(boolean idIsDeviceDefined, boolean discard, long id) {
+            this.idIsDeviceDefined = idIsDeviceDefined;
+            this.discard = discard;
+            this.id = id;
+        }
+
+        @Override
+        protected void write(Writer w) {
+            w.opcode(MIC_STOP_REQUEST);
+            w.bitBool(idIsDeviceDefined);
+            w.bitBool(discard);
+            w.bitsPadding(6);
+            w.l(id);
+        }
+    }
+
+    static class MicAckInd extends TxPacket {
+        final int shortId;
+        final long receivedSoFar;
+        final boolean seenEnd;
+
+        MicAckInd(int shortId, long receivedSoFar, boolean seenEnd) {
+            this.shortId = shortId;
+            this.receivedSoFar = receivedSoFar;
+            this.seenEnd = seenEnd;
+        }
+
+        @Override
+        protected void write(Writer w) {
+            w.opcode(MIC_ACK_IND);
+            w.bits(shortId, 13);
+            w.bits(receivedSoFar, 42);
+            w.bitBool(seenEnd);
+        }
+    }
+
+    static class MicDiscardRequest extends TxPacket {
+        final boolean keepOngoingRecording;
+        final boolean clearConfigs;
+
+        MicDiscardRequest(boolean keepOngoingRecording, boolean clearConfigs) {
+            this.keepOngoingRecording = keepOngoingRecording;
+            this.clearConfigs = clearConfigs;
+        }
+
+        @Override
+        protected void write(Writer w) {
+            w.opcode(MIC_DISCARD_REQUEST);
+            w.bitBool(keepOngoingRecording);
+            w.bitBool(clearConfigs);
+            w.bitsPadding(6);
+        }
+    }
+
+    static class GetMicOfflineConfigRequest extends TxPacket {
+        @Override
+        protected void write(Writer w) {
+            w.opcode(GET_MIC_OFFLINE_CONFIG_REQUEST);
+        }
+    }
 }
 
 abstract class RxPacket {
@@ -708,6 +923,16 @@ abstract class RxPacket {
     public static final int FALL_DETECTION_TRIGGERED_NOTIFICATION = 40;
     public static final int FALL_DETECTION_SAMPLES_NOTIFICATION = 41;
     public static final int CANCEL_FALL_DETECTION_RESPONSE = 42;
+    public static final int MIC_CONFIGURE_RESPONSE = 43;
+    public static final int MIC_START_RESPONSE = 44;
+    public static final int MIC_STOP_RESPONSE = 45;
+    public static final int MIC_DISCARD_RESPONSE = 46;
+    public static final int MIC_STREAM_STARTED_NOTIFICATION = 47;
+    public static final int MIC_STREAM_ENDED_NOTIFICATION = 48;
+    public static final int MIC_DATA_NOTIFICATION = 49;
+    public static final int MIC_DATA_NO_DROP_NOTIFICATION = 50;
+    public static final int MIC_DETACHED_NOTIFICATION = 51;
+    public static final int GET_MIC_OFFLINE_CONFIG_RESPONSE = 52;
 
     static class UnexpectedEndOfPacketException extends Exception {
     }
@@ -824,6 +1049,7 @@ abstract class RxPacket {
         boolean linkIsEncrypted;
         boolean isInPublicMode;
         boolean hasBondInfo;
+        boolean supportsAesCtr;
 
         FullVerifyResponse1(byte[] arr) throws UnexpectedEndOfPacketException {
             super(arr);
@@ -836,6 +1062,7 @@ abstract class RxPacket {
             linkIsEncrypted = r.bitBool();
             isInPublicMode = r.bitBool();
             hasBondInfo = r.bitBool();
+            supportsAesCtr = r.bitBool();
             r = null;
         }
     }
@@ -849,13 +1076,15 @@ abstract class RxPacket {
         int firmwareVersion;
         int batteryLevel;
         String serialNumber;
+        boolean hasMic;
 
         FullVerifyResponse2(byte[] arr) throws UnexpectedEndOfPacketException {
             super(arr);
             appCredentialsMatch = r.bitBool();
             caresAboutAppCredentials = r.bitBool();
             isDuo = r.bitBool();
-            r.bitsPadding(5);
+            hasMic = r.bitBool();
+            r.bitsPadding(4);
             buttonUuid = r.ba(16);
             int nameLen = r.b();
             if (nameLen < 0 || nameLen > 23) {
@@ -903,19 +1132,43 @@ abstract class RxPacket {
     }
 
     static class QuickVerifyResponse extends RxPacket {
+        /** Length of the packet (excluding opcode and signature) when the x25519 extension is included. */
+        static final int LENGTH_WITH_X25519 = 13 + 4 + 64 + 6 + 1 + 32;
+
         byte[] random;
         int tmpId;
         boolean linkIsEncrypted;
         boolean hasBondInfo;
         boolean isDuo;
+        boolean hasMic;
+        boolean encryptionApplied;
 
-        QuickVerifyResponse(byte[] arr) throws UnexpectedEndOfPacketException {
+        // x25519 extension
+        boolean hasX25519;
+        int firmwareVersion;
+        byte[] signature;
+        byte[] bdAddr;
+        boolean bdAddrType;
+        byte[] ecdhPublicKey;
+
+        QuickVerifyResponse(byte[] arr, boolean parseX25519) throws UnexpectedEndOfPacketException {
             super(arr);
             random = r.ba(8);
             tmpId = r.i();
             linkIsEncrypted = r.bitBool();
             hasBondInfo = r.bitBool();
             isDuo = r.bitBool();
+            hasMic = r.bitBool();
+            encryptionApplied = r.bitBool();
+            r.bitsPadding(3);
+            if (parseX25519) {
+                hasX25519 = true;
+                firmwareVersion = r.i();
+                signature = r.ba(64);
+                bdAddr = r.ba(6);
+                bdAddrType = r.bool();
+                ecdhPublicKey = r.ba(32);
+            }
         }
     }
 
@@ -1157,6 +1410,128 @@ abstract class RxPacket {
             samples = new short[numSamplesInPacket * 3];
             for (int i = 0; i < numSamplesInPacket * 3; i++) {
                 samples[i] = (short)r.s();
+            }
+        }
+    }
+
+    static class MicConfigureResponse extends RxPacket {
+        int status;
+        boolean hasOngoingHostStream;
+        boolean hasBufferedData;
+        long hostId;
+
+        MicConfigureResponse(byte[] arr) throws UnexpectedEndOfPacketException {
+            super(arr);
+            status = r.b();
+            hasOngoingHostStream = r.bitBool();
+            hasBufferedData = r.bitBool();
+            r.bitsPadding(6);
+            hostId = r.l();
+        }
+    }
+
+    static class MicStartResponse extends RxPacket {
+        int status;
+
+        MicStartResponse(byte[] arr) throws UnexpectedEndOfPacketException {
+            super(arr);
+            status = r.b();
+        }
+    }
+
+    static class MicStopResponse extends RxPacket {
+        int status;
+
+        MicStopResponse(byte[] arr) throws UnexpectedEndOfPacketException {
+            super(arr);
+            status = r.b();
+        }
+    }
+
+    static class MicStreamStartedNotification extends RxPacket {
+        MicStream stream = new MicStream();
+
+        MicStreamStartedNotification(byte[] arr) throws UnexpectedEndOfPacketException {
+            super(arr);
+            stream.hostId = r.l();
+            stream.deviceId = r.l();
+            stream.triggerTimestamp = r.bits(48);
+            stream.originHost = r.bitBool();
+            stream.button = (int) r.bits(1);
+            stream.triggerId = (int) r.bits(4);
+            stream.recordedOffline = r.bitBool();
+            stream.startedBeforeAttach = r.bitBool();
+            stream.recordedSoFar = r.bits(42);
+            stream.recordingCompleted = r.bitBool();
+            r.bitsPadding(5);
+            stream.preSkip = r.s();
+            stream.params = new MicStreamParams();
+            stream.hasBuzzerSound = stream.params.readSummary(r);
+        }
+    }
+
+    static class MicStreamEndedNotification extends RxPacket {
+        long stopTimestamp;
+        long totalLength;
+        int reason;
+        int stopTriggerId;
+        int stopButton;
+
+        MicStreamEndedNotification(byte[] arr) throws UnexpectedEndOfPacketException {
+            super(arr);
+            stopTimestamp = r.bits(48);
+            totalLength = r.bits(42);
+            reason = (int) r.bits(4);
+            stopTriggerId = (int) r.bits(4);
+            stopButton = (int) r.bits(1);
+            r.bitsPadding(5);
+        }
+    }
+
+    static class MicDataNotification extends RxPacket {
+        long droppedAudio; // 2.5 ms units
+        byte[] opusPacket;
+
+        MicDataNotification(byte[] arr, boolean withDroppedAudio) throws UnexpectedEndOfPacketException {
+            super(arr);
+            if (withDroppedAudio) {
+                // Protobuf style varint, little endian
+                int shift = 0;
+                while (true) {
+                    int b = r.b();
+                    droppedAudio |= (long) (b & 0x7f) << shift;
+                    if ((b & 0x80) == 0) {
+                        break;
+                    }
+                    shift += 7;
+                    if (shift > 56) {
+                        throw new UnexpectedEndOfPacketException();
+                    }
+                }
+            }
+            opusPacket = r.ba(r.left());
+        }
+    }
+
+    static class GetMicOfflineConfigResponse extends RxPacket {
+        List<MicRule> rules = new ArrayList<>();
+
+        GetMicOfflineConfigResponse(byte[] arr) throws UnexpectedEndOfPacketException {
+            super(arr);
+            int numRules = (int) r.bits(4);
+            int numSounds = (int) r.bits(4);
+            List<int[]> soundIndices = new ArrayList<>();
+            for (int i = 0; i < numRules; i++) {
+                MicRule rule = new MicRule();
+                soundIndices.add(rule.read(r));
+                rules.add(rule);
+            }
+            List<MicBuzzerSound> sounds = new ArrayList<>();
+            for (int i = 0; i < numSounds; i++) {
+                sounds.add(MicBuzzerSound.read(r));
+            }
+            for (int i = 0; i < numRules; i++) {
+                rules.get(i).resolveSounds(soundIndices.get(i), sounds);
             }
         }
     }
